@@ -303,11 +303,39 @@ def extract_product_info_rows(page_html: str) -> List[Tuple[str, str]]:
 
     cms_match = re.search(r'<div class="cms-content">(.*?)</div>\s*</div>', section_html, re.I | re.S)
     fragment = cms_match.group(1) if cms_match else section_html
-    text = strip_tags(fragment)
-    lines = [line.strip(" -\t") for line in text.splitlines() if line.strip()]
+
+    fragment = re.sub(r"<style[^>]*>.*?</style>", "", fragment, flags=re.I | re.S)
+    fragment = re.sub(r"<script[^>]*>.*?</script>", "", fragment, flags=re.I | re.S)
+
     rows: List[Tuple[str, str]] = []
-    for idx, line in enumerate(lines, start=1):
-        rows.append((f"line_{idx:02d}", line))
+    heading = None
+
+    for match in re.finditer(r'<(h[1-6]|p|li)[^>]*>(.*?)</\1>', fragment, re.I | re.S):
+        tag = match.group(1).lower()
+        inner = match.group(2)
+        inner = re.sub(r"<br\s*/?>", "\n", inner, flags=re.I)
+        strong_match = re.search(r'^\s*<(?:strong|b)[^>]*>(.*?)</(?:strong|b)>\s*(.*)$', inner, re.I | re.S)
+        if strong_match:
+            title = clean_cell_text(strong_match.group(1))
+            rest = clean_cell_text(strong_match.group(2))
+            if title:
+                rows.append((normalize_detail_key(title), rest or title))
+                continue
+
+        text_value = clean_cell_text(inner)
+        if not text_value:
+            continue
+
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            heading = text_value
+            continue
+
+        if heading:
+            rows.append((normalize_detail_key(heading), text_value))
+            heading = None
+        else:
+            rows.append((f"content_{len(rows)+1:02d}", text_value))
+
     return rows
 
 
@@ -573,28 +601,66 @@ def download_image(session: requests.Session, img_url: str, out_file: Path) -> i
     return total
 
 
-def write_variant_csvs(product_dir: Path, bundle: VariantBundle) -> None:
-    info_csv = product_dir / "product_info.csv"
-    specs_csv = product_dir / "specifications.csv"
-    box_csv = product_dir / "whats_in_the_box.csv"
+def normalize_detail_key(text: str) -> str:
+    text = (text or "").strip()
+    text = text.lower()
+    text = text.replace("&", " and ")
+    text = re.sub(r"[^a-z0-9]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    return text or "content"
 
-    with info_csv.open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["product_url", "model_name", "storage", "color", "variant_label", "line_key", "content"])
-        for key, content in bundle.product_info_rows:
-            w.writerow([bundle.product_url, bundle.model_name, bundle.storage, bundle.color, bundle.variant_label, key, content])
 
-    with specs_csv.open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["product_url", "model_name", "storage", "color", "variant_label", "section", "field", "value"])
+def write_details_csv(product_dir: Path, bundles: List[VariantBundle]) -> None:
+    details_csv = product_dir / "details.csv"
+
+    all_dynamic_keys = []
+    seen_keys = set()
+    rows = []
+
+    for bundle in bundles:
+        row = {
+            "product_url": bundle.product_url,
+            "model_name": bundle.model_name,
+            "variant_label": bundle.variant_label,
+            "color": bundle.color,
+            "storage": bundle.storage,
+        }
+
         for section, field, value in bundle.specification_rows:
-            w.writerow([bundle.product_url, bundle.model_name, bundle.storage, bundle.color, bundle.variant_label, section, field, value])
+            key = normalize_detail_key(field)
+            if key in {"product_url", "model_name", "variant_label", "color", "storage"}:
+                key = f"spec_{key}"
+            row[key] = value
+            if key not in seen_keys:
+                seen_keys.add(key)
+                all_dynamic_keys.append(key)
 
-    with box_csv.open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["product_url", "model_name", "storage", "color", "variant_label", "item_index", "content"])
+        for info_key, content in bundle.product_info_rows:
+            key = normalize_detail_key(info_key)
+            if key in row and row.get(key):
+                row[key] = f"{row[key]}\n{content}"
+            else:
+                row[key] = content
+            if key not in seen_keys:
+                seen_keys.add(key)
+                all_dynamic_keys.append(key)
+
         for idx, content in enumerate(bundle.whats_in_the_box_rows, start=1):
-            w.writerow([bundle.product_url, bundle.model_name, bundle.storage, bundle.color, bundle.variant_label, idx, content])
+            key = f"in_the_box_{idx:02d}"
+            row[key] = content
+            if key not in seen_keys:
+                seen_keys.add(key)
+                all_dynamic_keys.append(key)
+
+        rows.append(row)
+
+    headers = ["product_url", "model_name", "variant_label", "color", "storage"] + all_dynamic_keys
+
+    with details_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore")
+        w.writeheader()
+        for row in rows:
+            w.writerow(row)
 
 
 def crawl_product(session: requests.Session, product_url: str, images_root: Path, pause: float) -> List[DownloadRecord]:
@@ -610,7 +676,7 @@ def crawl_product(session: requests.Session, product_url: str, images_root: Path
     product_dir.mkdir(parents=True, exist_ok=True)
 
     if bundles:
-        write_variant_csvs(product_dir, bundles[0])
+        write_details_csv(product_dir, bundles)
 
     color_counts = sum(1 for bundle in bundles if bundle.color)
 
