@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
-"""Mobileciti 产品图片爬取脚本
+"""Mobileciti 产品图片与详情抓取脚本。
 
 功能：
 1) 支持直接传入一个或多个 product 链接抓取图片
 2) 支持从本地 mobileciti CSV 文件按关键字匹配商品链接并抓取
-3) 自动提取产品页中 JSON-LD + 图片资源中的原图链接（含不同分辨率）
-4) 下载到本地并生成 manifest.csv
+3) 自动提取产品页图片原图链接（含不同分辨率 / 变体图片）
+4) 同时抓取 Product Info / Specifications / What's in the box 并生成 CSV
+5) 下载到本地并生成 manifest.csv
 
 示例:
-  python3 scrapers/mobileciti_image_crawler.py --url https://www.mobileciti.com.au/apple-iphone-17-pro-max-512gb-deep-blue
-  python3 scrapers/mobileciti_image_crawler.py --keyword "iPhone 17 Pro Max" --from-csv mobileciti-phones.csv --out mobileciti-i17
-  python3 scrapers/mobileciti_image_crawler.py --urls-file urls.txt --pause 0.8
+  python3 mobileciti_image_crawler.py --url https://www.mobileciti.com.au/alcatel-1-black --out ./mobileciti_images
+  python3 mobileciti_image_crawler.py --keyword "iPhone 15 Pro Max" --from-csv mobileciti-phones.csv --out mobileciti-i15pm
+  python3 mobileciti_image_crawler.py --urls-file urls.txt --pause 0.8
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import html
+import json
 import re
 import sys
 import time
-import os
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set
-from urllib.parse import quote_plus, urljoin, urlparse, parse_qs, urlunparse
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -43,10 +45,24 @@ UA = (
 @dataclass
 class DownloadRecord:
     product_url: str
+    variant_label: str
     image_url: str
     local_file: str
     status: str
     size: int
+
+
+@dataclass
+class VariantBundle:
+    product_url: str
+    model_name: str
+    storage: str
+    color: str
+    variant_label: str
+    image_urls: List[str]
+    product_info_rows: List[Tuple[str, str]]
+    specification_rows: List[Tuple[str, str, str]]
+    whats_in_the_box_rows: List[str]
 
 
 def make_session(timeout: int = 20, retries: int = 2, user_agent: str = UA) -> requests.Session:
@@ -62,7 +78,6 @@ def make_session(timeout: int = 20, retries: int = 2, user_agent: str = UA) -> r
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     session.headers.update({"User-Agent": user_agent})
-    session.request_kwargs = {"timeout": timeout}
     return session
 
 
@@ -110,25 +125,22 @@ def fetch_html(session: requests.Session, url: str) -> Optional[str]:
     except Exception:
         return None
 
-def parse_json_candidates(html: str) -> List[str]:
+
+def parse_json_candidates(page_html: str) -> List[str]:
     candidates: List[str] = []
-    # 捕获 application/ld+json 中的 image 字段
     script_blocks = re.findall(
         r"<script[^>]*type=\"application/ld\\+json\"[^>]*>(.*?)</script>",
-        html,
+        page_html,
         flags=re.I | re.S,
     )
-    for b in script_blocks:
-        b = b.strip()
-        if not b:
+    for block in script_blocks:
+        block = block.strip()
+        if not block:
             continue
-        # 处理实体或转义字符
-        b = b.replace("&quot;", '"').replace("&apos;", "'")
-        b = b.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+        block = block.replace("&quot;", '"').replace("&apos;", "'")
+        block = block.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
         try:
-            import json
-
-            obj = json.loads(b)
+            obj = json.loads(block)
         except Exception:
             continue
 
@@ -149,11 +161,10 @@ def parse_json_candidates(html: str) -> List[str]:
     return candidates
 
 
-def parse_script_url_candidates(html: str) -> List[str]:
-    # 抓取 HTML 与转义后 HTML 中的媒体链接（去掉 \/ 和 \\/ 的转义）
+def parse_script_url_candidates(page_html: str) -> List[str]:
     candidates: List[str] = []
-    normalized = html.replace("\\/", "/").replace("\\\\/", "/")
-    for txt in (html, normalized):
+    normalized = page_html.replace("\\/", "/").replace("\\\\/", "/")
+    for txt in (page_html, normalized):
         candidates.extend(
             re.findall(
                 r"https?://[^\"'\s>]+/media/catalog/product/[^\"'\s>]+",
@@ -171,15 +182,14 @@ def parse_script_url_candidates(html: str) -> List[str]:
     return candidates
 
 
-def parse_html_attr_candidates(html: str, page_url: str) -> List[str]:
-    # srcset/src 等字段里也可能藏着图片（包括 protocol-relative 的 //）
+def parse_html_attr_candidates(page_html: str, page_url: str) -> List[str]:
     attrs: List[str] = []
     attr_re = re.compile(
         r"(?:srcset|src|data-src|data-full|data-original|data-srcset|href)\s*=\s*(?:\"([^\"]+)\"|'([^']+)')",
         flags=re.I,
     )
-    for m in attr_re.finditer(html):
-        raw = m.group(1) or m.group(2)
+    for match in attr_re.finditer(page_html):
+        raw = match.group(1) or match.group(2)
         if not raw:
             continue
         if "," in raw and any(ch.isdigit() for ch in raw):
@@ -188,16 +198,26 @@ def parse_html_attr_candidates(html: str, page_url: str) -> List[str]:
                 attrs.append(absolute_url(part, page_url))
             continue
         attrs.append(absolute_url(raw.strip(), page_url))
-
     return attrs
 
 
-def parse_url_candidates(html: str, page_url: str) -> List[str]:
-    urls: List[str] = []
-    urls.extend(parse_json_candidates(html))
-    urls.extend(parse_script_url_candidates(html))
-    urls.extend(parse_html_attr_candidates(html, page_url))
-    return urls
+def parse_gallery_images(page_html: str) -> List[str]:
+    match = re.search(r'"data"\s*:\s*(\[\{.*?\}\])\s*,\s*"options"', page_html, re.S)
+    if not match:
+        return []
+    try:
+        gallery = json.loads(match.group(1))
+    except Exception:
+        return []
+
+    out: List[str] = []
+    for item in gallery:
+        if not isinstance(item, dict):
+            continue
+        full = item.get("full") or item.get("img") or item.get("thumb")
+        if isinstance(full, str):
+            out.append(full)
+    return out
 
 
 def parse_image_size_score(url: str) -> int:
@@ -206,7 +226,6 @@ def parse_image_size_score(url: str) -> int:
     width = int(q.get("width", ["0"])[0]) if q.get("width") else 0
     height = int(q.get("height", ["0"])[0]) if q.get("height") else 0
     area = width * height
-
     img_type = (q.get("image-type") or [""])[0].lower()
     type_score = {
         "full": 50000,
@@ -214,7 +233,6 @@ def parse_image_size_score(url: str) -> int:
         "small_image": 15000,
         "thumbnail": 100,
     }.get(img_type, 1000)
-
     return area * 10 + type_score
 
 
@@ -229,65 +247,254 @@ def dedupe_images(urls: Iterable[str], base: str) -> List[str]:
             continue
         if u.lower().startswith("javascript:"):
             continue
-
         key = u.split("?")[0].lower()
         by_base[key].append(u)
 
     for key, group in by_base.items():
-        # 同一个文件名取分辨率最高的一张
-        best = max(group, key=parse_image_size_score)
-        normalized[key] = best
+        normalized[key] = max(group, key=parse_image_size_score)
 
-    # 稳定输出：先按文件名再按 query
-    result = [normalized[k] for k in sorted(normalized.keys())]
-    return result
+    return [normalized[k] for k in sorted(normalized.keys())]
+
+
+def safe_slug(text: str, limit: int = 120) -> str:
+    text = (text or "unknown").strip()
+    text = re.sub(r"[\\/:*?\"<>|]+", "_", text)
+    text = re.sub(r"\s+", " ", text)
+    text = text.replace("&", "and")
+    text = re.sub(r"[^a-zA-Z0-9._()\- ]+", "_", text)
+    text = text.strip(" ._") or "unknown"
+    return text[:limit]
 
 
 def safe_slug_from_url(url: str, limit: int = 120) -> str:
     p = urlparse(url)
     slug = p.path.strip("/").split("/")[-1] or "product"
-    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", slug)
-    return slug[:limit]
+    return safe_slug(slug, limit=limit)
 
 
-def download_image(session: requests.Session, img_url: str, out_file: Path) -> int:
-    r = session.get(img_url, stream=True, timeout=20)
-    if r.status_code >= 400:
-        raise RuntimeError(f"http {r.status_code}")
-    total = 0
-    with out_file.open("wb") as f:
-        for chunk in r.iter_content(chunk_size=8192):
-            if not chunk:
-                continue
-            f.write(chunk)
-            total += len(chunk)
-    return total
+def strip_tags(fragment: str) -> str:
+    fragment = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
+    fragment = re.sub(r"</(li|p|div|h\d|tr|table|section|ul|ol)>", "\n", fragment, flags=re.I)
+    fragment = re.sub(r"<[^>]+>", "", fragment)
+    fragment = html.unescape(fragment)
+    fragment = fragment.replace("\xa0", " ")
+    fragment = re.sub(r"\n{3,}", "\n\n", fragment)
+    return fragment.strip()
 
 
-def extract_product_images(session: requests.Session, product_url: str) -> List[str]:
-    html = fetch_html(session, product_url)
-    if not html:
+def clean_cell_text(text: str) -> str:
+    text = html.unescape(text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.replace("\xa0", " ")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def extract_section_html(page_html: str, section_name: str) -> str:
+    pattern = rf'<section[^>]+data-scroll-content="{re.escape(section_name)}"[^>]*>(.*?)</section>'
+    match = re.search(pattern, page_html, re.I | re.S)
+    return match.group(1) if match else ""
+
+
+def extract_product_info_rows(page_html: str) -> List[Tuple[str, str]]:
+    section_html = extract_section_html(page_html, "product-info")
+    if not section_html:
         return []
 
-    urls = parse_url_candidates(html, product_url)
+    cms_match = re.search(r'<div class="cms-content">(.*?)</div>\s*</div>', section_html, re.I | re.S)
+    fragment = cms_match.group(1) if cms_match else section_html
+    text = strip_tags(fragment)
+    lines = [line.strip(" -\t") for line in text.splitlines() if line.strip()]
+    rows: List[Tuple[str, str]] = []
+    for idx, line in enumerate(lines, start=1):
+        rows.append((f"line_{idx:02d}", line))
+    return rows
 
-    # 去重 + 过滤
-    urls = dedupe_images(urls, product_url)
 
-    # 按产品名称相关性排序（可读性）
-    # 以文件名尾段排序，通常是 1_3/2_3... 的顺序
-    urls.sort()
-    return urls
+def extract_specification_rows(page_html: str) -> List[Tuple[str, str, str]]:
+    section_html = extract_section_html(page_html, "specification")
+    if not section_html:
+        return []
+
+    rows: List[Tuple[str, str, str]] = []
+    table_iter = re.finditer(r'<table[^>]*>(.*?)</table>', section_html, re.I | re.S)
+    for table_match in table_iter:
+        table_html = table_match.group(1)
+        head_match = re.search(r'<thead>.*?<td[^>]*colspan="2"[^>]*>(.*?)</td>.*?</thead>', table_html, re.I | re.S)
+        section_title = clean_cell_text(head_match.group(1)) if head_match else "Specifications"
+        for row_match in re.finditer(r'<tr>(.*?)</tr>', table_html, re.I | re.S):
+            row_html = row_match.group(1)
+            label_match = re.search(r'<th[^>]*>(.*?)</th>', row_html, re.I | re.S)
+            value_match = re.search(r'<td[^>]*>(.*?)</td>', row_html, re.I | re.S)
+            if not label_match or not value_match:
+                continue
+            label = clean_cell_text(label_match.group(1))
+            value = clean_cell_text(value_match.group(1))
+            if label or value:
+                rows.append((section_title, label, value))
+    return rows
+
+
+def extract_whats_in_the_box_rows(page_html: str) -> List[str]:
+    section_html = extract_section_html(page_html, "whatinthebox")
+    if not section_html:
+        return []
+
+    items = re.findall(r'<li[^>]*>(.*?)</li>', section_html, re.I | re.S)
+    if items:
+        return [clean_cell_text(item) for item in items if clean_cell_text(item)]
+
+    text = strip_tags(section_html)
+    return [line.strip(" -\t") for line in text.splitlines() if line.strip()]
+
+
+def parse_swatch_json_config(page_html: str) -> Optional[dict]:
+    idx = page_html.find('"Magento_Swatches/js/swatch-renderer"')
+    if idx == -1:
+        return None
+    start = page_html.find('"jsonConfig":', idx)
+    if start == -1:
+        return None
+    brace_start = page_html.find('{', start)
+    if brace_start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for pos in range(brace_start, len(page_html)):
+        ch = page_html[pos]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == '\\':
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(page_html[brace_start : pos + 1])
+                except Exception:
+                    return None
+    return None
+
+
+def extract_variant_bundles(page_html: str, product_url: str) -> List[VariantBundle]:
+    base_product_info = extract_product_info_rows(page_html)
+    base_specifications = extract_specification_rows(page_html)
+    base_whats_in_box = extract_whats_in_the_box_rows(page_html)
+
+    heading_match = re.search(r'<h1[^>]*class="page-title"[^>]*>(.*?)</h1>', page_html, re.I | re.S)
+    page_title_match = re.search(r'<title>(.*?)</title>', page_html, re.I | re.S)
+    page_title = clean_cell_text(heading_match.group(1)) if heading_match else (clean_cell_text(page_title_match.group(1)) if page_title_match else safe_slug_from_url(product_url))
+    page_title = re.sub(r"\s*\|\s*Mobileciti(?:\s+Online)?$", "", page_title, flags=re.I).strip() or page_title
+
+    swatch_cfg = parse_swatch_json_config(page_html)
+    base_images = dedupe_images(
+        parse_gallery_images(page_html)
+        + parse_json_candidates(page_html)
+        + parse_script_url_candidates(page_html)
+        + parse_html_attr_candidates(page_html, product_url),
+        product_url,
+    )
+
+    if not swatch_cfg:
+        return [
+            VariantBundle(
+                product_url=product_url,
+                model_name=page_title,
+                storage="",
+                color="",
+                variant_label=page_title,
+                image_urls=base_images,
+                product_info_rows=base_product_info,
+                specification_rows=base_specifications,
+                whats_in_the_box_rows=base_whats_in_box,
+            )
+        ]
+
+    attributes = swatch_cfg.get("attributes") or {}
+    option_id_to_label: Dict[str, str] = {}
+    option_id_to_code: Dict[str, str] = {}
+    for attr in attributes.values():
+        code = str(attr.get("code") or "")
+        for option in attr.get("options") or []:
+            option_id = str(option.get("id") or "")
+            if option_id:
+                option_id_to_label[option_id] = str(option.get("label") or "")
+                option_id_to_code[option_id] = code
+
+    product_index = swatch_cfg.get("index") or {}
+    images_by_product = swatch_cfg.get("images") or {}
+
+    bundles: List[VariantBundle] = []
+    for product_id, selected_options in product_index.items():
+        color = ""
+        storage = ""
+        if isinstance(selected_options, dict):
+            for _, option_id in selected_options.items():
+                option_id = str(option_id)
+                label = option_id_to_label.get(option_id, "")
+                code = option_id_to_code.get(option_id, "")
+                if code == "color":
+                    color = label
+                elif code == "storage":
+                    storage = label
+
+        variant_parts = [part for part in [page_title, storage, color] if part]
+        variant_label = " - ".join(variant_parts) if variant_parts else page_title
+
+        variant_images_raw: List[str] = []
+        for item in images_by_product.get(str(product_id), []):
+            if not isinstance(item, dict):
+                continue
+            full = item.get("full") or item.get("img") or item.get("thumb")
+            if isinstance(full, str):
+                variant_images_raw.append(full)
+        variant_images = dedupe_images(variant_images_raw or base_images, product_url)
+
+        bundles.append(
+            VariantBundle(
+                product_url=product_url,
+                model_name=page_title,
+                storage=storage,
+                color=color,
+                variant_label=variant_label,
+                image_urls=variant_images,
+                product_info_rows=base_product_info,
+                specification_rows=base_specifications,
+                whats_in_the_box_rows=base_whats_in_box,
+            )
+        )
+
+    return bundles or [
+        VariantBundle(
+            product_url=product_url,
+            model_name=page_title,
+            storage="",
+            color="",
+            variant_label=page_title,
+            image_urls=base_images,
+            product_info_rows=base_product_info,
+            specification_rows=base_specifications,
+            whats_in_the_box_rows=base_whats_in_box,
+        )
+    ]
 
 
 def search_urls_from_csv(csv_path: Path, keyword: str, max_items: int) -> List[str]:
     if not csv_path.exists():
         return []
-
     kw = keyword.strip().lower()
     if not kw:
         return []
-
     out: List[str] = []
     try:
         with csv_path.open("r", encoding="utf-8") as f:
@@ -321,12 +528,10 @@ def collect_product_urls(args: argparse.Namespace) -> List[str]:
     urls: List[str] = []
     if args.url:
         urls.extend(args.url)
-
     if args.urls_file:
         p = Path(args.urls_file)
         if p.exists():
             urls.extend([line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip()])
-
     if args.keyword:
         urls.extend(search_urls_from_csv(Path(args.from_csv), args.keyword, args.max_products))
 
@@ -351,51 +556,114 @@ def collect_product_urls(args: argparse.Namespace) -> List[str]:
             continue
         seen.add(u)
         result.append(u)
-
     return result
 
 
-def crawl_product(session: requests.Session, product_url: str, product_dir: Path, pause: float) -> List[DownloadRecord]:
-    records: List[DownloadRecord] = []
-    imgs = extract_product_images(session, product_url)
+def download_image(session: requests.Session, img_url: str, out_file: Path) -> int:
+    r = session.get(img_url, stream=True, timeout=20)
+    if r.status_code >= 400:
+        raise RuntimeError(f"http {r.status_code}")
+    total = 0
+    with out_file.open("wb") as f:
+        for chunk in r.iter_content(chunk_size=8192):
+            if not chunk:
+                continue
+            f.write(chunk)
+            total += len(chunk)
+    return total
 
-    if not imgs:
-        return [
-            DownloadRecord(product_url=product_url, image_url="", local_file="", status="no_images", size=0)
-        ]
 
+def write_variant_csvs(product_dir: Path, bundle: VariantBundle) -> None:
+    info_csv = product_dir / "product_info.csv"
+    specs_csv = product_dir / "specifications.csv"
+    box_csv = product_dir / "whats_in_the_box.csv"
+
+    with info_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["product_url", "model_name", "storage", "color", "variant_label", "line_key", "content"])
+        for key, content in bundle.product_info_rows:
+            w.writerow([bundle.product_url, bundle.model_name, bundle.storage, bundle.color, bundle.variant_label, key, content])
+
+    with specs_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["product_url", "model_name", "storage", "color", "variant_label", "section", "field", "value"])
+        for section, field, value in bundle.specification_rows:
+            w.writerow([bundle.product_url, bundle.model_name, bundle.storage, bundle.color, bundle.variant_label, section, field, value])
+
+    with box_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["product_url", "model_name", "storage", "color", "variant_label", "item_index", "content"])
+        for idx, content in enumerate(bundle.whats_in_the_box_rows, start=1):
+            w.writerow([bundle.product_url, bundle.model_name, bundle.storage, bundle.color, bundle.variant_label, idx, content])
+
+
+def crawl_product(session: requests.Session, product_url: str, images_root: Path, pause: float) -> List[DownloadRecord]:
+    page_html = fetch_html(session, product_url)
+    if not page_html:
+        return [DownloadRecord(product_url=product_url, variant_label="", image_url="", local_file="", status="fetch_failed", size=0)]
+
+    bundles = extract_variant_bundles(page_html, product_url)
+    all_records: List[DownloadRecord] = []
+
+    product_dir_name = safe_slug(bundles[0].model_name) if bundles and bundles[0].model_name else safe_slug_from_url(product_url)
+    product_dir = images_root / product_dir_name
     product_dir.mkdir(parents=True, exist_ok=True)
 
-    for i, img_url in enumerate(imgs, start=1):
-        ext = Path(urlparse(img_url).path).suffix.lower() or ".jpg"
-        out_file = product_dir / f"{i:02d}{ext}"
+    if bundles:
+        write_variant_csvs(product_dir, bundles[0])
 
-        try:
-            size = download_image(session, img_url, out_file)
-            status = "ok"
-        except Exception as e:
-            size = 0
-            status = f"fail: {e}"
+    color_counts = sum(1 for bundle in bundles if bundle.color)
 
-        records.append(
-            DownloadRecord(
-                product_url=product_url,
-                image_url=img_url,
-                local_file=str(out_file.relative_to(product_dir.parents[1])),
-                status=status,
-                size=size,
+    for bundle in bundles:
+        if color_counts > 1 and bundle.color:
+            target_dir = product_dir / safe_slug(bundle.color)
+        else:
+            target_dir = product_dir
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        if not bundle.image_urls:
+            all_records.append(
+                DownloadRecord(
+                    product_url=product_url,
+                    variant_label=bundle.variant_label,
+                    image_url="",
+                    local_file="",
+                    status="no_images",
+                    size=0,
+                )
             )
-        )
-        time.sleep(pause)
+            continue
 
-    return records
+        for i, img_url in enumerate(bundle.image_urls, start=1):
+            ext = Path(urlparse(img_url).path).suffix.lower() or ".jpg"
+            out_file = target_dir / f"{i:02d}{ext}"
+            try:
+                size = download_image(session, img_url, out_file)
+                status = "ok"
+            except Exception as e:
+                size = 0
+                status = f"fail: {e}"
+
+            all_records.append(
+                DownloadRecord(
+                    product_url=product_url,
+                    variant_label=bundle.variant_label,
+                    image_url=img_url,
+                    local_file=str(out_file.relative_to(images_root.parent)),
+                    status=status,
+                    size=size,
+                )
+            )
+            time.sleep(pause)
+
+    return all_records
 
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Mobileciti 产品图片抓取工具")
     p.add_argument("--url", action="append", help="直接传入产品页 URL，可以重复")
     p.add_argument("--urls-file", help="每行一个 URL 的文件")
-    p.add_argument("--keyword", help="按关键字从 CSV 中匹配商品（例如 'iPhone 17 Pro Max'）")
+    p.add_argument("--keyword", help="按关键字从 CSV 中匹配商品（例如 'iPhone 15 Pro Max'）")
     p.add_argument("--from-csv", default="mobileciti-phones.csv", help="关键词匹配的 CSV 文件路径")
     p.add_argument("--max-products", type=int, default=20, help="关键词匹配后最多取前 N 个（默认 20）")
     p.add_argument("--out", default="mobileciti_images", help="输出目录")
@@ -405,7 +673,6 @@ def main() -> int:
     p.add_argument("--ua", default=UA, help="User-Agent")
 
     args = p.parse_args()
-
     if not (args.url or args.urls_file or args.keyword):
         p.error("至少需要 --url / --urls-file / --keyword 中任意一个")
 
@@ -422,23 +689,19 @@ def main() -> int:
 
     all_records: List[DownloadRecord] = []
     for idx, purl in enumerate(product_urls, 1):
-        slug = safe_slug_from_url(purl)
-        product_dir = images_root / slug
-
         print(f"[{idx}/{len(product_urls)}] 抓取中: {purl}")
-        records = crawl_product(session, purl, product_dir, args.pause)
+        records = crawl_product(session, purl, images_root, args.pause)
         all_records.extend(records)
 
     with manifest.open("w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["product_url", "image_url", "local_file", "status", "size_bytes"])
+        w.writerow(["product_url", "variant_label", "image_url", "local_file", "status", "size_bytes"])
         for r in all_records:
-            w.writerow([r.product_url, r.image_url, r.local_file, r.status, r.size])
+            w.writerow([r.product_url, r.variant_label, r.image_url, r.local_file, r.status, r.size])
 
     ok = sum(1 for r in all_records if r.status == "ok")
-    fail = sum(1 for r in all_records if r.status != "ok" and r.status != "no_images")
+    fail = sum(1 for r in all_records if r.status not in {"ok", "no_images"})
     empty = sum(1 for r in all_records if r.status == "no_images")
-
     print(f"完成。成功={ok}, 失败={fail}, 无图={empty}, 清单={manifest}")
     return 0
 
