@@ -1,0 +1,9 @@
+node_modules/
+.state/
+image/
+output/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db
