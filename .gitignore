@@ -1,0 +1,4 @@
+image/
+manifest.csv
+__pycache__/
+.DS_Store
